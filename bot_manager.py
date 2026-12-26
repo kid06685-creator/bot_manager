@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import threading
@@ -5,11 +6,13 @@ import time
 import uuid
 import requests
 from telethon import TelegramClient, events
+from telethon.sessions import StringSession
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
-API_ID = int(os.environ["API_ID"])
-API_HASH = os.environ["API_HASH"]
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
+ADMIN_ID = int(os.environ["ADMIN_ID"].strip())
+API_ID = int(os.environ["API_ID"].strip())
+API_HASH = os.environ["API_HASH"].strip()
+STRING_SESSION = os.environ.get("STRING_SESSION", "").strip()
 
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -46,6 +49,24 @@ def tg_call(method, payload):
         return r.json()
     except Exception as e:
         print(f"Error calling {method}: {e}")
+        return {"ok": False, "description": str(e)}
+
+
+def tg_send_photo_file(chat_id, photo_path, caption="", reply_markup=None):
+    try:
+        data = {"chat_id": str(chat_id), "caption": (caption or "")[:1024]}
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        with open(photo_path, "rb") as f:
+            r = requests.post(
+                f"{API_URL}/sendPhoto",
+                data=data,
+                files={"photo": f},
+                timeout=40,
+            )
+        return r.json()
+    except Exception as e:
+        print(f"Error sending photo file: {e}")
         return {"ok": False, "description": str(e)}
 
 
@@ -158,8 +179,8 @@ def sources_keyboard(key):
             {"text": f"📡 {src}", "callback_data": "noop"},
             {"text": "❌ حذف", "callback_data": f"src|rm|{key}|{idx}"},
         ])
-    rows.append([{"text": "➕ إضافة مصدر جديد", "callback_data": "src|add|{key}"}])
-    rows.append([{"text": "⬅️ إعدادات القناة", "callback_data": "ch|open|{key}"}])
+    rows.append([{"text": "➕ إضافة مصدر جديد", "callback_data": f"src|add|{key}"}])
+    rows.append([{"text": "⬅️ إعدادات القناة", "callback_data": f"ch|open|{key}"}])
     return {"inline_keyboard": rows}
 
 
@@ -212,6 +233,7 @@ def send_review_post(chat_id, target_key):
     }
 
     photo_id = item.get("photo_file_id")
+    img_path = item.get("img_path")
 
     if photo_id:
         tg_call(
@@ -223,8 +245,19 @@ def send_review_post(chat_id, target_key):
                 "reply_markup": kb,
             },
         )
+    elif img_path and os.path.exists(img_path):
+        tg_send_photo_file(chat_id, img_path, caption=text, reply_markup=kb)
     else:
         send_msg(chat_id, text, reply_markup=kb)
+
+
+def cleanup_temp_media(item):
+    img_path = item.get("img_path")
+    if img_path and os.path.exists(img_path):
+        try:
+            os.remove(img_path)
+        except Exception as e:
+            print(f"Error removing temp media {img_path}: {e}")
 
 
 def publish_item(target_key, token):
@@ -242,19 +275,24 @@ def publish_item(target_key, token):
         caption = f"{caption}\n\n{sig}".strip()
 
     photo_id = item.get("photo_file_id")
+    img_path = item.get("img_path")
 
     if photo_id:
         res = tg_call(
             "sendPhoto",
             {"chat_id": target["chat_id"], "photo": photo_id, "caption": caption[:1024]},
         )
+    elif img_path and os.path.exists(img_path):
+        res = tg_send_photo_file(target["chat_id"], img_path, caption=caption)
     else:
         res = tg_call("sendMessage", {"chat_id": target["chat_id"], "text": caption or "منشور"})
 
     if res.get("ok"):
+        cleanup_temp_media(item)
         with queue_lock:
+            queue = load_data(QUEUE_FILE, {})
             queue.pop(token, None)
-        save_data(QUEUE_FILE, queue)
+            save_data(QUEUE_FILE, queue)
         return True, f"تم النشر في {target.get('title')}"
     return False, res.get("description") or "فشل النشر"
 
@@ -345,6 +383,7 @@ def handle_message(msg):
         token = uuid.uuid4().hex[:10]
         queue[token] = {
             "photo_file_id": photos[-1]["file_id"] if photos else None,
+            "img_path": None,
             "caption": caption,
             "source": source_ref,
             "created_at": int(time.time()),
@@ -482,10 +521,14 @@ def handle_callback(cq):
     if parts[0] == "act" and len(parts) == 4:
         action, target_key, token = parts[1], parts[2], parts[3]
         queue = load_data(QUEUE_FILE, {})
+        item = queue.get(token)
         if action == "skip":
+            if item:
+                cleanup_temp_media(item)
             with queue_lock:
+                queue = load_data(QUEUE_FILE, {})
                 queue.pop(token, None)
-            save_data(QUEUE_FILE, queue)
+                save_data(QUEUE_FILE, queue)
             answer_cq(cq_id, "تم التخطي ⏭️")
             send_review_post(chat_id, target_key)
         elif action == "pub":
@@ -497,17 +540,21 @@ def handle_callback(cq):
     answer_cq(cq_id)
 
 
-def telethon_worker():
-    client = TelegramClient("userbot_session", API_ID, API_HASH)
+async def run_userbot():
+    if not STRING_SESSION:
+        print("STRING_SESSION غير مضبوط؛ تم إيقاف الـ Userbot لتفادي طلب إدخال الهاتف على Render.")
+        return
+
+    client = TelegramClient(StringSession(STRING_SESSION), API_ID, API_HASH)
 
     @client.on(events.NewMessage)
     async def handler(event):
         if not event.is_channel:
             return
-        
+
         chat = await event.get_chat()
-        username = chat.username or str(chat.id)
-        chat_ref = f"@{username}" if chat.username else str(chat.id)
+        username = getattr(chat, "username", None)
+        chat_ref = f"@{username}" if username else str(chat.id)
 
         channels = load_data(CHANNELS_FILE, {})
         monitor_sources = set()
@@ -520,24 +567,19 @@ def telethon_worker():
 
         text = event.raw_text or ""
         token = uuid.uuid4().hex[:10]
-        
-        if event.photo:
-            photo = await event.download_media(file=bytes)
-            photo_file_id = None
-        else:
-            photo_file_id = None
-            photo = None
 
         photo_path = None
-        if photo:
-            os.makedirs("temp_media", exist_ok=True)
-            photo_path = os.path.join("temp_media", f"{token}.jpg")
-            with open(photo_path, "wb") as f:
-                f.write(photo)
+        if event.photo:
+            photo_bytes = await event.download_media(file=bytes)
+            if photo_bytes:
+                os.makedirs("temp_media", exist_ok=True)
+                photo_path = os.path.join("temp_media", f"{token}.jpg")
+                with open(photo_path, "wb") as f:
+                    f.write(photo_bytes)
 
         queue = load_data(QUEUE_FILE, {})
         queue[token] = {
-            "photo_file_id": photo_file_id,
+            "photo_file_id": None,
             "img_path": photo_path,
             "caption": text,
             "source": chat_ref,
@@ -545,9 +587,16 @@ def telethon_worker():
         }
         save_data(QUEUE_FILE, queue)
 
-    print("جاري تشغيل الـ Userbot...")
-    client.start()
-    client.run_until_disconnected()
+    print("جاري تشغيل الـ Userbot عبر STRING_SESSION...")
+    await client.start()
+    await client.run_until_disconnected()
+
+
+def telethon_worker():
+    try:
+        asyncio.run(run_userbot())
+    except Exception as e:
+        print(f"Userbot stopped with error: {e}")
 
 
 def main():
